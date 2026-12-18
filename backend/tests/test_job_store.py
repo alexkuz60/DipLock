@@ -151,16 +151,22 @@ def test_store_can_be_disabled(monkeypatch):
 
 
 def test_prune_removes_jobs_of_unknown_and_extra_history():
-    """Обход сносит задачи исчезнувших записей и историю сверх лимита."""
+    """Обход сносит задачи исчезнувших записей и «неключевую» историю сверх лимита.
+
+    Лимит истории касается только записей **без ключа хранения** (сравнение пары,
+    чаты ИИ): ключевые — это текущие результаты обработки записей, их вытеснять
+    нельзя (иначе «готово» в БД останется без файла задачи, 18.12.2026).
+    """
     manager = JobManager(max_concurrent=1, history_limit=10)
     alive, ghost, extra0, extra1, extra2 = _run_jobs(
         manager,
         [
-            {"meta": {"recording_id": "alive"}},
-            {"meta": {"recording_id": "ghost"}},
-            {"meta": {"recording_id": "alive"}},
-            {"meta": {"recording_id": "alive"}},
-            {"meta": {"recording_id": "alive"}},
+            {"kind": "spectrum", "meta": {"recording_id": "alive"}},
+            {"kind": "spectrum", "meta": {"recording_id": "ghost"}},
+            # Три «неключевые» задачи (без recording_id): по ним и работает лимит
+            {"kind": "compare"},
+            {"kind": "compare"},
+            {"kind": "compare"},
         ],
     )
     # Время файла задаём явно: порядок истории (кто «самый старый») — часть проверки,
@@ -174,10 +180,84 @@ def test_prune_removes_jobs_of_unknown_and_extra_history():
     assert len(job_store.record_files(settings)) == 4
 
     removed = job_store.prune_records(settings, known_recording_ids={"alive"}, limit=2)
-    # Лимит отсчитывается от новых: остаются extra1 и extra2, уходят самые старые.
-    assert set(removed) == {alive.job_id, extra0.job_id}
+    # Лимит отсчитывается от новых «неключевых»: остаются extra1 и extra2, уходит
+    # самый старый extra0; ключевой результат записи alive не тронут.
+    assert set(removed) == {extra0.job_id}
     left = {os.path.basename(path) for path in job_store.record_files(settings)}
-    assert left == {f"{extra1.job_id}.json", f"{extra2.job_id}.json"}
+    assert left == {
+        f"{alive.job_id}.json", f"{extra1.job_id}.json", f"{extra2.job_id}.json",
+    }
+
+
+def test_prune_limit_does_not_evict_current_results():
+    """Текущие результаты (ключевые файлы) не вытесняются лимитом истории."""
+    manager = JobManager(max_concurrent=1, history_limit=10)
+    jobs = _run_jobs(
+        manager,
+        [
+            {"kind": "dipoles", "meta": {"recording_id": f"rec-{index}"}}
+            for index in range(4)
+        ],
+    )
+    for offset, job in enumerate(jobs, start=1):
+        stamp = 1_700_000_000.0 + offset
+        os.utime(job_store.job_path(settings, job.job_id), (stamp, stamp))
+
+    removed = job_store.prune_records(settings, known_recording_ids={f"rec-{i}" for i in range(4)}, limit=1)
+
+    assert removed == []
+    assert len(job_store.record_files(settings)) == 4
+    # А исчезнувшая запись — по-прежнему повод снести файл
+    removed = job_store.prune_records(
+        settings, known_recording_ids={f"rec-{i}" for i in range(3)}, limit=1,
+    )
+    assert removed == [jobs[3].job_id]
+
+
+def test_same_key_replaces_previous_file():
+    """Один текущий результат на ключ (18.12.2026): новый успех заменяет прежний файл.
+
+    Ключ — вид × запись × объект: у ``preprocess`` объект — стадия, у
+    ``dipole_refine`` — эпоха, поэтому стадии и эпохи живут рядом, а повтор по
+    той же стадии/эпохе прежний файл сносит (и из RAM-истории тоже).
+    """
+    manager = JobManager(max_concurrent=1, history_limit=10)
+    first = _run_job(manager, kind="dipoles", meta={"recording_id": "rec-1"})
+    second = _run_job(manager, kind="dipoles", meta={"recording_id": "rec-1"})
+    # Другая запись и другой вид — свои файлы, их замена не касается
+    other_rec = _run_job(manager, kind="dipoles", meta={"recording_id": "rec-2"})
+    other_kind = _run_job(manager, kind="report", meta={"recording_id": "rec-1"})
+    # Стадии предподготовки и эпохи уточнения — разные ключи, живут рядом
+    stage_a = _run_job(manager, kind="preprocess", meta={"recording_id": "rec-1", "stage": "artifacts"})
+    stage_b = _run_job(manager, kind="preprocess", meta={"recording_id": "rec-1", "stage": "epochs"})
+    refine_3 = _run_job(manager, kind="dipole_refine", meta={"recording_id": "rec-1", "epoch_index": 3})
+    refine_5 = _run_job(manager, kind="dipole_refine", meta={"recording_id": "rec-1", "epoch_index": 5})
+
+    left = {os.path.basename(path) for path in job_store.record_files(settings)}
+    assert f"{first.job_id}.json" not in left
+    assert left == {
+        f"{job.job_id}.json"
+        for job in (second, other_rec, other_kind, stage_a, stage_b, refine_3, refine_5)
+    }
+    # RAM-история держит то же правило: заменённый job_id больше не отдаётся
+    assert manager.get(first.job_id) is None
+    assert manager.get(second.job_id) is not None
+
+
+def test_failed_job_does_not_wipe_last_good_result():
+    """Сбой расчёта не уничтожает последний успешный результат того же ключа."""
+    manager = JobManager(max_concurrent=1, history_limit=10)
+    good = _run_job(manager, kind="dipoles", meta={"recording_id": "rec-1"})
+    bad = _run_job(
+        manager, kind="dipoles", meta={"recording_id": "rec-1"}, error=RuntimeError("сбой"),
+    )
+    left = {os.path.basename(path) for path in job_store.record_files(settings)}
+    assert f"{good.job_id}.json" in left
+    assert f"{bad.job_id}.json" in left  # сама ошибка — тоже история задачи
+    # А следующий успех сносит и прежний успех, и файл ошибки
+    fresh = _run_job(manager, kind="dipoles", meta={"recording_id": "rec-1"})
+    left = {os.path.basename(path) for path in job_store.record_files(settings)}
+    assert left == {f"{fresh.job_id}.json"}
 
 
 def test_broken_and_foreign_files_are_skipped(isolated_results):

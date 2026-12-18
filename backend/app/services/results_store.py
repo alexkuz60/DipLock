@@ -16,8 +16,15 @@
 
 Инварианты:
 
-* **история, не UPSERT** (§8.4.2): повторный расчёт с тем же отпечатком —
-  честная новая строка;
+* **один текущий результат на ключ** (правка 18.12.2026, решение владельца):
+  запись хранит **последний вариант обработки** — новый прогон того же вида
+  заменяет прежние строки (``sessions`` с детьми, ``analyses`` с детьми,
+  ``report_runs`` с детьми), а не копит историю: нейрофизиолог сам решает,
+  пересчитывать ли с другими параметрами, а ВМ облака не тратит место на
+  прошлые варианты. Ключ — вид × запись × объект (стадия у ``preprocess``,
+  эпоха у ``dipole_refine``, канал у ``spectrogram``); прогон пакета и отчёт
+  живут рядом (у отчёта свой ``analyses``). Правило то же, что у файлов задач
+  (``job_store.retention_key``);
 * **TTL строки = TTL записи** (§8.4.3): дочерние строки удаляются каскадно
   вместе с ``recording`` (``recording_store``);
 * **полный счёт имён** (§8.4.4): в ``report_name_counts`` идут все имена словаря,
@@ -34,7 +41,7 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import load_only
 
 from app.core.config import settings
@@ -88,6 +95,101 @@ def _point_mni(point: dict[str, Any]) -> tuple[float | None, float | None, float
     return float(mni[0]), float(mni[1]), float(mni[2])
 
 
+# ---------- один текущий результат на ключ (правка 18.12.2026) ---------------
+#
+# Новый прогон того же вида × записи × объекта **заменяет** прежние строки:
+# БД хранит последний вариант обработки, а не историю (решение владельца,
+# экономия места на ВМ; правило то же, что у файлов задач —
+# ``job_store.retention_key``). Дети удаляются явно: у ``epochs``/``dipoles``
+# внешние ключи без ``ON DELETE`` (на SQLite каскад ещё зависит от
+# ``PRAGMA foreign_keys``), а у ``analysis_*``/``report_*`` каскад есть, но
+# полагаться на различие диалектов в одном месте не стоит.
+
+
+async def _drop_sessions(session: Any, ids: list[str]) -> None:
+    """Сносит прогоны ``sessions`` вместе с ``dipoles`` и ``epochs``."""
+    if not ids:
+        return
+    await session.execute(delete(Dipole).where(Dipole.session_id.in_(ids)))
+    await session.execute(delete(EpochRecord).where(EpochRecord.session_id.in_(ids)))
+    await session.execute(delete(Session).where(Session.id.in_(ids)))
+
+
+async def _drop_previous_sessions(
+    session: Any, recording_id: str, kind: str, *, epoch_index: int | None = None,
+) -> int:
+    """Убирает прежние прогоны ``sessions`` того же вида (и эпохи — у уточнения)."""
+    rows = list((await session.scalars(
+        select(Session).where(
+            Session.recording_id == recording_id, Session.kind == kind,
+        )
+    )).all())
+    if epoch_index is not None:
+        rows = [
+            row for row in rows
+            if (row.params_json or {}).get("epoch_index") == epoch_index
+        ]
+    await _drop_sessions(session, [row.id for row in rows])
+    return len(rows)
+
+
+async def _drop_analyses(session: Any, ids: list[int]) -> None:
+    """Сносит прогоны пакета ``analyses`` с полосами, точками и кластерами."""
+    if not ids:
+        return
+    await session.execute(delete(DipolePoint).where(DipolePoint.analysis_id.in_(ids)))
+    await session.execute(delete(DipoleCluster).where(DipoleCluster.analysis_id.in_(ids)))
+    await session.execute(delete(AnalysisBand).where(AnalysisBand.analysis_id.in_(ids)))
+    await session.execute(delete(Analysis).where(Analysis.id.in_(ids)))
+
+
+async def _drop_reports(session: Any, ids: list[int]) -> None:
+    """Сносит прогоны автоотчёта ``report_runs`` с их агрегатами."""
+    if not ids:
+        return
+    await session.execute(
+        delete(ReportBandSummary).where(ReportBandSummary.report_run_id.in_(ids))
+    )
+    await session.execute(
+        delete(ReportNameCount).where(ReportNameCount.report_run_id.in_(ids))
+    )
+    await session.execute(delete(ReportDynamics).where(ReportDynamics.report_run_id.in_(ids)))
+    await session.execute(delete(ReportRun).where(ReportRun.id.in_(ids)))
+
+
+async def _drop_previous_package(session: Any, recording_id: str) -> int:
+    """Убирает прежний прогон пакета записи (``analyses``, не занятые отчётом).
+
+    ``analyses`` пишут и пакет поддиапазонов, и автоотчёт (у отчёта свой
+    ``analyses`` — на него ссылается ``report_runs.analyses_id``). Отчёт живёт
+    своей стадией, поэтому пакет сносит только **свои** прежние прогоны.
+    """
+    referenced = [
+        int(value) for value in (await session.scalars(
+            select(ReportRun.analyses_id).where(ReportRun.analyses_id.is_not(None))
+        )).all() if value is not None
+    ]
+    rows = list((await session.scalars(
+        select(Analysis.id).where(Analysis.recording_id == recording_id)
+    )).all())
+    ids = [int(row) for row in rows if int(row) not in set(referenced)]
+    await _drop_analyses(session, ids)
+    return len(ids)
+
+
+async def _drop_previous_reports(session: Any, recording_id: str) -> int:
+    """Убирает прежний автоотчёт записи вместе с его ``analyses``."""
+    rows = list((await session.scalars(
+        select(ReportRun).where(ReportRun.recording_id == recording_id)
+    )).all())
+    if not rows:
+        return 0
+    await _drop_reports(session, [int(row.id) for row in rows])
+    linked = [int(row.analyses_id) for row in rows if row.analyses_id is not None]
+    await _drop_analyses(session, linked)
+    return len(rows)
+
+
 def _session_row(
     recording: Recording,
     kind: str,
@@ -127,6 +229,9 @@ async def _persist_preprocess(
     """
     if getattr(params, "stage", None) != "epochs":
         return  # строку прогона оставляет только стадия, порождающая эпохи
+    # Хранится только последний вариант нарезки записи: прежняя строка прогона
+    # (с её эпохами) сносится до вставки новой.
+    await _drop_previous_sessions(session, recording.recording_id, "preprocess")
     epoch_length_ms = float(result.get("epoch_length_ms") or 0.0)
     row = _session_row(
         recording, "preprocess", job_id, params,
@@ -159,6 +264,9 @@ async def _persist_dipole_scan(
     result: dict[str, Any], job_id: str,
 ) -> None:
     """Шаг ②: быстрый расчёт → прогон + эпохи по точкам + строки диполей."""
+    # Один текущий результат на запись: прежний быстрый расчёт (с эпохами и
+    # строками диполей) заменяется новым.
+    await _drop_previous_sessions(session, recording.recording_id, "dipoles")
     freq_band = _band_str(result.get("filter_band_hz"))
     epoch_length_ms = float(
         result.get("epoch_length_ms") or getattr(params, "epoch_length_ms", 0.0) or 0.0
@@ -217,8 +325,14 @@ async def _persist_dipole_refine(
 
     «Было/стало» не теряется: уточнение — отдельная строка ``method='bem_fit'``
     (и отдельный прогон с ``params_json.epoch_index``), а не правка точки
-    быстрого расчёта — история не UPSERT (§8.4.2).
+    быстрого расчёта. Хранится последнее уточнение **своей эпохи**: повторное
+    «Уточнить» ту же эпоху заменяет прежнюю строку, уточнения других эпох
+    остаются.
     """
+    epoch_index = int(getattr(params, "epoch_index", -1))
+    await _drop_previous_sessions(
+        session, recording.recording_id, "dipole_refine", epoch_index=epoch_index,
+    )
     scan = getattr(params, "scan", None)
     freq_band = _band_str(getattr(scan, "filter_band", None))
     epoch_length_ms = float(getattr(scan, "epoch_length_ms", 0.0) or 0.0)
@@ -230,7 +344,6 @@ async def _persist_dipole_refine(
     session.add(row)
     await session.flush()
 
-    epoch_index = int(getattr(params, "epoch_index", -1))
     epoch_row = EpochRecord(
         session_id=row.id,
         epoch_index=epoch_index,
@@ -265,6 +378,22 @@ async def _persist_spectrogram(
     result: dict[str, Any], job_id: str,
 ) -> None:
     """Шаг ②: спектрограмма → строка прогона (сетка каналов — в кэше, не в БД)."""
+    # Ключ — канал: спектрограммы разных каналов живут рядом, повтор по тому же
+    # каналу заменяет прежнюю строку.
+    channel = str(getattr(params, "channel", "") or "")
+    rows = list((await session.scalars(
+        select(Session).where(
+            Session.recording_id == recording.recording_id,
+            Session.kind == "spectrogram",
+        )
+    )).all())
+    await _drop_sessions(
+        session,
+        [
+            row.id for row in rows
+            if str((row.params_json or {}).get("channel") or "") == channel
+        ],
+    )
     session.add(_session_row(
         recording, "spectrogram", job_id, params,
         freq_band=_band_str(result.get("filter_band_hz")),
@@ -294,7 +423,11 @@ async def _persist_report(
     ``run_report``), полный счёт имён — ``name_counts`` в агрегатах полос
     (§8.4.4). Оба потребляются здесь (``pop``) и не попадают ни в файл задачи,
     ни в ответ UI — там агрегаты.
+
+    Хранится последний отчёт записи: прежний ``report_runs`` (с агрегатами и
+    своим ``analyses``) сносится до вставки нового.
     """
+    await _drop_previous_reports(session, recording.recording_id)
     points_by_band: dict[str, list[dict[str, Any]]] = dict(
         result.pop("_package_points", None) or {}
     )
@@ -455,7 +588,12 @@ async def _persist_dipole_batch(
     неизмерённое — ``None``, не 0). В отличие от отчёта, точки из результата
     **не** вынимаются: контракт ``DipoleBatchResult`` несёт их в раздел «Диполи»
     (набор результатов С1).
+
+    Хранится последний прогон пакета записи: прежние ``analyses`` (с полосами,
+    точками и кластерами) сносятся до вставки нового; прогон, на который
+    ссылается сохранённый автоотчёт, не трогается — отчёт живёт своей стадией.
     """
+    await _drop_previous_package(session, recording.recording_id)
     bands = list(result.get("bands") or [])
     totals = [b.get("n_epochs_total") for b in bands if b.get("n_epochs_total") is not None]
     used = [b.get("n_epochs_used") for b in bands if b.get("n_epochs_used") is not None]

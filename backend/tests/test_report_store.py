@@ -7,6 +7,7 @@
 """
 import asyncio
 import os
+from typing import Any
 
 import pytest
 from sqlalchemy import func, select
@@ -331,19 +332,94 @@ def test_kd_verdict_computed_when_thresholds_configured(monkeypatch):
     asyncio.run(_check())
 
 
-def test_repeat_report_appends_history():
-    """§8.4.2: повтор с тем же отпечатком — честная новая строка, не UPSERT."""
+def test_repeat_report_replaces_previous():
+    """Один текущий отчёт (18.12.2026): повтор заменяет прежний прогон и его analyses."""
     rec = _recording(_REC)
-    for job_id in ("job-r1", "job-r2"):
-        asyncio.run(results_store.persist_recording_result(
-            "report", rec, _params(), _report_result(), job_id,
-        ))
+    asyncio.run(results_store.persist_recording_result(
+        "report", rec, _params(), _report_result(), "job-r1",
+    ))
+    asyncio.run(results_store.persist_recording_result(
+        "report", rec, _params(), _report_result(), "job-r2",
+    ))
+
+    async def _orphans(model: Any, column: str, parent: Any) -> int:
+        """Число строк-сирот: ребёнок ссылается на несуществующего родителя."""
+        async with db_module.AsyncSessionLocal() as session:
+            query = select(func.count()).select_from(model).where(
+                getattr(model, column).not_in(select(parent.id))
+            )
+            return int(await session.scalar(query) or 0)
 
     async def _check():
-        assert await _count(ReportRun, recording_id=_REC) == 2
-        assert await _count(Analysis, recording_id=_REC) == 2
+        runs = await _rows(ReportRun, recording_id=_REC)
+        analyses = await _rows(Analysis, recording_id=_REC)
+        assert [run.job_id for run in runs] == ["job-r2"]
+        assert len(analyses) == 1
+        assert await _count(ReportBandSummary, report_run_id=runs[0].id) > 0
+        assert await _count(DipolePoint, analysis_id=analyses[0].id) > 0
+        # Дети прежнего прогона снесены вместе с ним — сирот нет (id строк
+        # SQLite может переиспользовать, поэтому сверяем по родителю)
+        for model, column, parent in (
+            (ReportBandSummary, "report_run_id", ReportRun),
+            (ReportNameCount, "report_run_id", ReportRun),
+            (ReportDynamics, "report_run_id", ReportRun),
+            (DipolePoint, "analysis_id", Analysis),
+            (AnalysisBand, "analysis_id", Analysis),
+        ):
+            assert await _orphans(model, column, parent) == 0
 
     asyncio.run(_check())
+
+
+def _package_result() -> dict:
+    """Минимальный результат пакета ``dipole_batch`` (пустые полосы — для ключей)."""
+    return {
+        "recording_id": _REC,
+        "method": "fast_grid",
+        "channels": [],
+        "sfreq": 250.0,
+        "epoch_length_ms": 1000.0,
+        "grid_mm": 7.0,
+        "reference": "average",
+        "params_sig": "pkg-sig",
+        "bands": [],
+        "warnings": [],
+        "duration_sec_calc": 1.0,
+    }
+
+
+def test_report_and_package_keep_each_other():
+    """Отчёт и пакет — разные стадии: замена одного ``analyses`` другого не сносит.
+
+    У отчёта свой ``analyses`` (на него ссылается ``report_runs.analyses_id``),
+    поэтому повтор пакета сносит только прежние **свои** прогоны, а повтор
+    отчёта — только свой (вместе со своими агрегатами и точками).
+    """
+    rec = _recording(_REC)
+
+    async def _job_ids() -> list[str]:
+        return sorted(str(row.job_id) for row in await _rows(Analysis, recording_id=_REC))
+
+    for job_id in ("job-pkg-1", "job-pkg-2"):
+        asyncio.run(results_store.persist_recording_result(
+            "dipole_batch", rec, None, _package_result(), job_id,
+        ))
+    asyncio.run(results_store.persist_recording_result(
+        "report", rec, _params(), _report_result(), "job-r1",
+    ))
+    assert asyncio.run(_job_ids()) == ["job-pkg-2", "job-r1"]
+
+    # Повтор пакета: прежний пакет заменён, analyses отчёта на месте
+    asyncio.run(results_store.persist_recording_result(
+        "dipole_batch", rec, None, _package_result(), "job-pkg-3",
+    ))
+    assert asyncio.run(_job_ids()) == ["job-pkg-3", "job-r1"]
+
+    # Повтор отчёта: заменён только отчёт, пакет на месте
+    asyncio.run(results_store.persist_recording_result(
+        "report", rec, _params(), _report_result(), "job-r2",
+    ))
+    assert asyncio.run(_job_ids()) == ["job-pkg-3", "job-r2"]
 
 
 def test_recording_cascade_covers_written_report_rows():

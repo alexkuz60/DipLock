@@ -460,26 +460,16 @@ def test_montage_requires_dipole_data(client, tmp_path, edf_file, isolated_io):
 
 
 def test_montage_dipole_job_id_selects_source(client, tmp_path, edf_file, isolated_io):
-    """dipole_job_id: явный прогон — свой ключ рендера; неизвестный — 400."""
+    """dipole_job_id: явный id текущего прогона — тот же рендер; заменённый — 400.
+
+    Один текущий результат на ключ (18.12.2026): второй прогон пакета заменяет
+    первый файл на диске, поэтому прежний ``job-dipole-a`` уже неизвестен.
+    """
     recording = _register(tmp_path, edf_file)
     _seed_dipole_job(recording.recording_id, job_id="job-dipole-a")
     _seed_dipole_job(recording.recording_id, job_id="job-dipole-b", n_epochs=3)
 
-    first = client.post(
-        f"{_PREFIX}/render",
-        json={
-            "recording_id": recording.recording_id,
-            "variant": "montage",
-            "boost_db": 0.0,
-            "loudness_phon": None,
-            "dipole_job_id": "job-dipole-a",
-        },
-    )
-    assert first.status_code == 202, first.text
-    assert _wait_render(client, first.json()["render_id"])["status"] == "succeeded"
-
-    # Тот же запрос с другим прогоном диполей — другой render_id (сцена другая).
-    second = client.post(
+    explicit = client.post(
         f"{_PREFIX}/render",
         json={
             "recording_id": recording.recording_id,
@@ -489,9 +479,27 @@ def test_montage_dipole_job_id_selects_source(client, tmp_path, edf_file, isolat
             "dipole_job_id": "job-dipole-b",
         },
     )
-    assert second.status_code == 202
-    assert second.json()["render_id"] != first.json()["render_id"]
-    assert _wait_render(client, second.json()["render_id"])["status"] == "succeeded"
+    assert explicit.status_code == 202, explicit.text
+    assert _wait_render(client, explicit.json()["render_id"])["status"] == "succeeded"
+
+    # Тот же запрос без явного id тоже успешен: без id берётся текущий прогон
+    # (ключ рендера включает сам `dipole_job_id`, поэтому id рендера свой).
+    default = client.post(
+        f"{_PREFIX}/render",
+        json={"recording_id": recording.recording_id, "variant": "montage",
+              "boost_db": 0.0, "loudness_phon": None},
+    )
+    assert default.status_code == 202
+    assert _wait_render(client, default.json()["render_id"])["status"] == "succeeded"
+
+    # Заменённый прогон файла не имеет (один текущий результат на ключ) → 400
+    replaced = client.post(
+        f"{_PREFIX}/render",
+        json={"recording_id": recording.recording_id, "variant": "montage",
+              "dipole_job_id": "job-dipole-a"},
+    )
+    assert replaced.status_code == 400
+    assert "job-dipole-a" in replaced.json()["detail"]
 
     unknown = client.post(
         f"{_PREFIX}/render",

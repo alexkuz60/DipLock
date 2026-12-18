@@ -149,9 +149,30 @@ def test_match_block_reports_shared_parameters(pair):
     assert result.freqs == sorted(result.freqs)
 
 
-def test_cluster_test_finds_alpha_difference(pair):
+@pytest.fixture
+def pair_long(tmp_path):
+    """Пара с большим числом эпох — для пермутационного теста нужна мощность.
+
+    При 8 эпохах на сторону (пара ``pair``) наблюдаемое разбиение меток не
+    экстремально для 64 пермутаций: p ≈ 0.06 — на границе значимости, и вердикт
+    зависит от зерна генератора (оно берётся из отпечатка пары, а отпечаток
+    меняется вместе с версиями отрисовки). 16 с записи дают 15 эпох на сторону —
+    p = 0.016 устойчиво.
+    """
+    rec_a = _register(
+        tmp_path, _alpha_edf(tmp_path, "rest-long.edf", amplitude_uv=2.0, seconds=16.0),
+        "rec-rest-long",
+    )
+    rec_b = _register(
+        tmp_path, _alpha_edf(tmp_path, "task-long.edf", amplitude_uv=20.0, seconds=16.0),
+        "rec-task-long",
+    )
+    return rec_a, rec_b
+
+
+def test_cluster_test_finds_alpha_difference(pair_long):
     """Кластерный тест находит различие по α и помечает его значимым."""
-    rec_a, rec_b = pair
+    rec_a, rec_b = pair_long
     result = CompareResult(**run_compare(rec_a, rec_b, settings, _params()))
 
     assert result.stats.method == "permutation_cluster_test"

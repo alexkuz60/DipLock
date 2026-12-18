@@ -23,6 +23,20 @@
 файлы задач исчезнувших записей сносит обход сирот (``services/orphans.py``,
 тот же обход, что и для каталогов кэшей), а лишние — по лимиту истории задач.
 
+Один текущий результат на ключ (правка 18.12.2026)
+--------------------------------------------------
+Владелец решил: БД и файлы задач хранят **последний вариант обработки**
+(экономия места на ВМ; нейрофизиолог сам решает, пересчитывать ли с другими
+параметрами). Поэтому успешная задача, записанная на диск, сносит прежние
+файлы **того же ключа хранения** (``retention_key``: вид × запись × объект —
+стадия у ``preprocess``, эпоха у ``dipole_refine``/``eloreta``, канал у
+``spectrogram``, событие у ``evoked``; остальные виды — запись целиком).
+Провалившаяся/отменённая задача не считается результатом: её файл сносится, но
+прежний **успешный** файл она не трогает (сбой расчёта не должен уничтожать
+последний рабочий результат). Файлы разных стадий/эпох/каналов живут рядом:
+``report`` сверяет числа с файлом стадии ``artifacts``, и запуск стадии
+``epochs`` его не сносит.
+
 Запись — через ``cache_store.cache_write``: это единственная в проекте копия
 «временный файл + ``os.replace``», и её семантика («сбой логируется и не ломает
 работу») для результатов задач верна так же, как для кэшей.
@@ -49,6 +63,73 @@ JOBS_SUBDIR = "jobs"
 
 # Ключ-маркер: результат не сохранён (не влез в предел размера).
 RESULT_OMITTED_KEY = "result_omitted"
+
+# Объект хранения внутри вида задачи: у каких видов результат осмысленно
+# множественный (стадии предподготовки, эпохи уточнения, каналы спектрограммы,
+# события ERP). Остальные виды — «запись целиком» (объект — пустая строка).
+_KIND_OBJECT_KEYS: dict[str, str] = {
+    "preprocess": "stage",
+    "dipole_refine": "epoch_index",
+    "eloreta": "epoch_index",
+    "spectrogram": "channel",
+    "evoked": "event_id",
+}
+
+
+def retention_key(record: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Ключ «одного текущего результата»: ``(вид, запись, объект)``.
+
+    ``None`` — у записи нет ``meta.recording_id`` (сравнение пары, задачи ИИ и
+    прочее, что не является результатом обработки одного EDF): такие файлы
+    политика хранения не сворачивает.
+    """
+    kind = str(record.get("kind") or "")
+    meta = record.get("meta") or {}
+    recording_id = str(meta.get("recording_id") or "")
+    if not kind or not recording_id:
+        return None
+    object_key = _KIND_OBJECT_KEYS.get(kind)
+    if object_key is None:
+        return kind, recording_id, ""
+    value = meta.get(object_key)
+    return kind, recording_id, "" if value is None else str(value)
+
+
+def prune_same_key(cfg: Settings, record: dict[str, Any]) -> list[str]:
+    """Сносит прежние файлы того же ключа хранения; возвращает их ``job_id``.
+
+    Вызывается после успешной записи нового файла (``save_record``). Правила:
+
+    * новый **успешный** результат заменяет прежний успешный и любые неудачные;
+    * новый **неуспешный** (failed/cancelled) сносит только прежние неудачные —
+      последний рабочий результат сбой не уничтожает;
+    * сам новый файл и файлы других ключей не трогаются.
+    """
+    key = retention_key(record)
+    if key is None:
+        return []
+    job_id = str(record.get("job_id") or "")
+    succeeded = record.get("status") == "succeeded"
+    removed: list[str] = []
+    for old in load_records(
+        cfg,
+        predicate=lambda item: (
+            str(item.get("job_id") or "") != job_id and retention_key(item) == key
+        ),
+    ):
+        if not succeeded and old.get("status") == "succeeded":
+            continue
+        old_id = str(old.get("job_id") or "")
+        try:
+            os.remove(job_path(cfg, old_id))
+        except OSError:
+            continue
+        removed.append(old_id)
+    if removed:
+        logger.info(
+            "Заменены прежние файлы задач (%s): %d", "/".join(key), len(removed),
+        )
+    return removed
 
 
 def jobs_dir(cfg: Settings) -> str:
@@ -116,6 +197,10 @@ def save_record(cfg: Settings, record: dict[str, Any]) -> str | None:
     path = job_path(cfg, job_id)
     if not cache_write(path, data, label="Результат задачи"):
         return None
+    # Один текущий результат на ключ хранения: прежние файлы того же вида ×
+    # записи × объекта сносятся **после** успешной записи нового (сбой записи
+    # не должен оставить запись без последнего результата).
+    prune_same_key(cfg, payload)
     return path
 
 
@@ -196,8 +281,15 @@ def prune_records(
 
     * задача записи, которой реестр больше не знает (TTL/лимит истории/очистка) —
       ссылка на её результат всё равно ответит 404;
-    * история задач сверх ``limit`` — самые старые файлы (в RAM история задач
-      тоже ограничена, ``jobs_history_limit``).
+    * история задач сверх ``limit`` — самые старые файлы **без ключа хранения**
+      (``retention_key``): сравнение пары, чаты ИИ и прочее, что не является
+      результатом обработки записи.
+
+    **Ключевые файлы лимитом не вытесняются** (правка 18.12.2026): под
+    политикой «один текущий результат на ключ» их число ограничено самими
+    ключами (вид × запись × объект) и жизненным циклом записи, а лимит истории
+    вытеснял **текущие** результаты старых записей — БД показывала «готово», а
+    `result_url` отвечал 404 (UI не мог показать сохранённое без пересчёта).
 
     ``known_recording_ids=None`` — обход по записям не делаем (только лимит).
     """
@@ -217,9 +309,24 @@ def prune_records(
             continue
         kept.append(record)
 
-    if limit is not None and limit > 0 and len(kept) > limit:
-        # ``load_records`` отдаёт от старых к новым — режем начало.
-        removed.extend(str(record.get("job_id")) for record in kept[: len(kept) - limit])
+    if limit is not None and limit > 0:
+        # ``load_records`` отдаёт от старых к новым — режем начало. Лимит — только
+        # по записям без ключа хранения; ключевые (текущие результаты) живут,
+        # пока жива запись.
+        unkeyed = [record for record in kept if retention_key(record) is None]
+        if len(unkeyed) > limit:
+            excess = {
+                str(record.get("job_id"))
+                for record in unkeyed[: len(unkeyed) - limit]
+            }
+            removed.extend(
+                str(record.get("job_id")) for record in kept
+                if str(record.get("job_id")) in excess
+            )
+            kept = [
+                record for record in kept
+                if str(record.get("job_id")) not in excess
+            ]
 
     for job_id in removed:
         try:

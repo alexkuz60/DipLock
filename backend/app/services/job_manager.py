@@ -513,6 +513,9 @@ class JobManager:
         # мегабайты, а это event-loop) и **после** освобождения слота семафора:
         # запись файла не должна занимать место параллельного расчёта.
         await asyncio.to_thread(job_store.save_record, settings, job.to_record())
+        # Хранение — один текущий результат на ключ: RAM-история держит то же
+        # правило (заменённый файл больше не отдаётся и по своему job_id).
+        self._forget_replaced(job)
         return job
 
 
@@ -567,6 +570,32 @@ class JobManager:
                 break
             self._order.pop(0)
             self._jobs.pop(oldest, None)
+
+    def _forget_replaced(self, job: "Job") -> None:
+        """Забывает из RAM прежние результаты того же ключа хранения.
+
+        Файлы задач хранят **один текущий результат** на ключ
+        (``job_store.retention_key``), и RAM-история обязана держать то же
+        правило: иначе заменённый файл продолжал бы отдаваться по своему
+        ``job_id`` из памяти до перезапуска процесса. Провалившаяся задача
+        прежний успешный результат не вытесняет — как и на диске.
+        """
+        key = job_store.retention_key({"kind": job.kind, "meta": job.meta})
+        if key is None:
+            return
+        succeeded = job.status == "succeeded"
+        for other_id in list(self._order):
+            if other_id == job.job_id:
+                continue
+            other = self._jobs.get(other_id)
+            if other is None or other.status in ("queued", "running"):
+                continue
+            if not succeeded and other.status == "succeeded":
+                continue
+            if job_store.retention_key({"kind": other.kind, "meta": other.meta}) != key:
+                continue
+            self._jobs.pop(other_id, None)
+            self._order.remove(other_id)
 
     def clear(self) -> None:
         """Очищает реестр и отменяет задачи (используется в тестах)."""

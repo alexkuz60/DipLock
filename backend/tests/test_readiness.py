@@ -100,7 +100,8 @@ def _seed() -> None:
     """Две записи с результатами и одна пустая: готовность обязана быть честной."""
     rec = _recording(_REC)
     asyncio.run(recording_store.upsert_recording(rec))
-    # Два прогона нарезки: история, не UPSERT (params берутся от последнего).
+    # Повторный прогон нарезки заменяет прежний (один текущий результат на ключ,
+    # 18.12.2026): params обязаны быть от последнего.
     asyncio.run(results_store.persist_recording_result(
         "preprocess", rec,
         PreprocessParams(stage="epochs", epoch_length_ms=1000.0),
@@ -191,7 +192,7 @@ def test_readiness_page_stages_and_latest_params(client):
     ]
 
     pre = _stage(row, "preprocess")
-    assert pre["state"] == "ready" and pre["n_runs"] == 2
+    assert pre["state"] == "ready" and pre["n_runs"] == 1
     assert pre["job_id"] == "job-ready-pre-2"  # последний прогон, не первый
     params = pre["params"]
     assert params["epoch_length_ms"] == 2000.0  # параметры именно последнего
@@ -279,7 +280,7 @@ def test_sort_keys_and_paging_over_sorted_set(client):
 
 
 def test_recording_readiness_card_history_and_404(client):
-    """Карточка: история прогонов (новые сверху) и 404 для неизвестной записи."""
+    """Карточка: прогоны стадии (один текущий на ключ) и 404 для неизвестной записи."""
     _seed()
     response = client.get(f"{_PREFIX}/recordings/{_REC}/readiness")
     assert response.status_code == 200
@@ -288,9 +289,11 @@ def test_recording_readiness_card_history_and_404(client):
     assert detail["readiness_ready"] == 4
 
     pre = _stage(detail, "preprocess")
-    assert [run["job_id"] for run in pre["runs"]] == ["job-ready-pre-2", "job-ready-pre-1"]
+    # Повторный прогон нарезки заменяет прежний — в карточке один прогон, и это
+    # последний (история на ключ не копится, 18.12.2026).
+    assert [run["job_id"] for run in pre["runs"]] == ["job-ready-pre-2"]
+    assert pre["n_runs"] == 1
     assert pre["runs"][0]["params"]["epoch_length_ms"] == 2000.0
-    assert pre["runs"][1]["params"]["epoch_length_ms"] == 1000.0
 
     missing = client.get(f"{_PREFIX}/recordings/rec-no-such/readiness")
     assert missing.status_code == 404

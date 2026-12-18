@@ -1,8 +1,9 @@
 """Write-API UI-разделов в ``sessions``/``epochs``/``dipoles`` (4.4, шаг ②).
 
-Проверяем правила §8.4: история, не UPSERT (повтор = новая строка), настоящий
-FK ``dipoles.epoch_id`` (F21), ``kind``/``job_id``/``params_json`` прогона и
-предел 4.4 (``spectrum`` не пишется).
+Проверяем правила §8.4: один текущий результат на ключ (повтор заменяет прежний
+прогон с детьми, правка 18.12.2026), настоящий FK ``dipoles.epoch_id`` (F21),
+``kind``/``job_id``/``params_json`` прогона и предел 4.4 (``spectrum`` не
+пишется).
 """
 import asyncio
 
@@ -107,38 +108,55 @@ def test_scan_result_writes_session_epochs_dipoles():
     asyncio.run(_check())
 
 
-def test_repeat_run_appends_history_not_upsert():
-    """Повторный расчёт — новая строка (§8.4.2: история, не UPSERT)."""
+def test_repeat_run_replaces_previous_result():
+    """Один текущий результат (18.12.2026): повтор заменяет прежний прогон и его детей."""
     rec = _recording("rec-history")
     params = DipoleScanParams(filter_band=(0.5, 2.0), epoch_length_ms=1000.0)
 
-    for job_id in ("job-a", "job-b"):
-        asyncio.run(results_store.persist_recording_result(
-            "dipoles", rec, params, _scan_result(), job_id,
-        ))
+    async def _first_session_id() -> str:
+        rows = await _rows(Session, recording_id="rec-history", kind="dipoles")
+        return str(rows[0].id)
+
+    asyncio.run(results_store.persist_recording_result(
+        "dipoles", rec, params, _scan_result(), "job-a",
+    ))
+    old_id = asyncio.run(_first_session_id())
+    asyncio.run(results_store.persist_recording_result(
+        "dipoles", rec, params, _scan_result(), "job-b",
+    ))
 
     async def _check():
         sessions = await _rows(Session, recording_id="rec-history", kind="dipoles")
-        assert sorted(s.job_id for s in sessions) == ["job-a", "job-b"]
-        # Дочерние строки каждого прогона не слиплись
+        assert [s.job_id for s in sessions] == ["job-b"]
+        # Дочерние строки прежнего прогона ушли вместе с ним — сирот нет
+        assert await _count(Dipole, session_id=old_id) == 0
+        assert await _count(EpochRecord, session_id=old_id) == 0
         assert await _count(Dipole, session_id=sessions[0].id) == 2
-        assert await _count(Dipole, session_id=sessions[1].id) == 2
+        assert await _count(EpochRecord, session_id=sessions[0].id) == 2
 
     asyncio.run(_check())
 
 
 def test_list_dipoles_for_sessions_batches_and_orders():
     """Пакетный экспорт: один запрос на набор сессий, порядок — как в ``session_ids``."""
-    rec = _recording("rec-batch")
     params = DipoleScanParams(filter_band=(0.5, 2.0), epoch_length_ms=1000.0)
-    for job_id in ("job-batch-a", "job-batch-b"):
+    # Две разные записи: у одной записи быстрый расчёт хранится один (замена),
+    # а пакетному экспорту нужен набор сессий.
+    for rec_id, job_id in (
+        ("rec-batch-a", "job-batch-a"), ("rec-batch-b", "job-batch-b"),
+    ):
         asyncio.run(results_store.persist_recording_result(
-            "dipoles", rec, params, _scan_result(), job_id,
+            "dipoles", _recording(rec_id), params,
+            {**_scan_result(), "recording_id": rec_id}, job_id,
         ))
 
     async def _check():
-        sessions = await _rows(Session, recording_id="rec-batch", kind="dipoles")
-        first, second = (str(row.id) for row in sorted(sessions, key=lambda row: row.job_id))
+        sessions = await _rows(Session, kind="dipoles")
+        batch = sorted(
+            (row for row in sessions if str(row.recording_id).startswith("rec-batch-")),
+            key=lambda row: row.job_id,
+        )
+        first, second = (str(row.id) for row in batch)
         rows = await results_store.list_dipoles_for_sessions([second, first])
         # Сессии идут в запрошенном порядке, внутри — по эпохам (time_ms точек)
         assert [row["session_id"] for row in rows] == [second, second, first, first]
@@ -248,6 +266,49 @@ def test_refine_writes_bem_fit_point():
         assert dipole.epoch_id == epochs[0].id
         assert dipole.gof == 0.91
         assert dipole.mni_y == -19.0
+
+    asyncio.run(_check())
+
+
+def test_refine_replaces_only_same_epoch():
+    """Уточнение хранится по (запись × эпоха): повтор той же эпохи заменяет её,
+    уточнения других эпох остаются."""
+    rec = _recording("rec-refine-epochs")
+    scan = DipoleScanParams(filter_band=(8.0, 13.0), epoch_length_ms=500.0)
+
+    def refine_result(epoch: int) -> dict:
+        return {
+            "recording_id": "rec-refine-epochs",
+            "method": "bem_fit",
+            "epoch_index": epoch,
+            "time_ms": 200.0 + epoch,
+            "point": {
+                "epoch_index": epoch,
+                "time_ms": 200.0 + epoch,
+                "head_coords": [-41.0, -21.0, 61.0],
+                "mni_coords": [-43.0, -19.0, 59.0],
+                "moment": [0.0, 1.0, 0.0],
+                "amplitude_nam": 50.0,
+                "gof": 0.9,
+            },
+        }
+
+    for epoch, job_id in ((3, "job-ref-3a"), (5, "job-ref-5"), (3, "job-ref-3b")):
+        params = DipoleRefineParams(scan=scan, epoch_index=epoch)
+        asyncio.run(results_store.persist_recording_result(
+            "dipole_refine", rec, params, refine_result(epoch), job_id,
+        ))
+
+    async def _check():
+        sessions = await _rows(Session, recording_id="rec-refine-epochs", kind="dipole_refine")
+        by_epoch = {row.params_json["epoch_index"]: row for row in sessions}
+        assert sorted(by_epoch) == [3, 5]
+        assert by_epoch[3].job_id == "job-ref-3b"  # повтор эпохи 3 заменил прежний
+        assert by_epoch[5].job_id == "job-ref-5"   # эпоха 5 не тронута
+        # Дети заменённого прогона ушли: у каждой эпохи своя одна эпоха/точка
+        for row in by_epoch.values():
+            assert await _count(EpochRecord, session_id=row.id) == 1
+            assert await _count(Dipole, session_id=row.id) == 1
 
     asyncio.run(_check())
 
