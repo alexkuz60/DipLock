@@ -584,6 +584,12 @@ export const useEdfRecording = create<EdfRecordingState>()((set, get) => ({
     // Расчёт диполей и спектр относятся к конкретной записи: результат прежней
     // записи на новую не переносим — точки и топокарты сбрасываются.
     useDipoleCalc.getState().reset()
+    // Кэш сессии (sessionStorage) → иначе подхват сохранённого с сервера
+    // (правка 18.12.2026): повторное открытие записи не требует пересчёта,
+    // если результат уже есть; ничего нет — раздел предложит пересчитать.
+    if (!useDipoleCalc.getState().restoreSession(meta.recording_id)) {
+      void useDipoleCalc.getState().restoreFromDb(meta.recording_id)
+    }
     // Спектрограмма «ЭЭГ» тоже принадлежит записи: канал и сетка прежней записи
     // к новой отношения не имеют.
     useEegParams.getState().reset()

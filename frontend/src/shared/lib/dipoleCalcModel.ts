@@ -438,6 +438,22 @@ export function resultMatchesParams(result: DipoleScanResult, params: CalcParams
 }
 
 /**
+ * Параметры панели из эха результата (notch, длина эпохи, сетка) — правка
+ * 18.12.2026: сохранённый результат (кэш браузера/БД) показывается с теми
+ * параметрами, с которыми он посчитан, и не горит сразу «параметры изменены».
+ * Остальное (`psdMethod`, пороги КД) — настройки просмотра/вердиктов, их не
+ * трогаем: спектр и КД к геометрии результата отношения не имеют.
+ */
+export function paramsFromResult(result: DipoleScanResult, params: CalcParams): CalcParams {
+  return {
+    ...params,
+    notchHz: result.notch_hz ?? null,
+    epochLengthMs: result.epoch_length_ms,
+    gridMm: result.grid_mm,
+  }
+}
+
+/**
  * Параметры расчёта в целостном виде: сохранённые в localStorage значения могут
  * быть из другой версии UI или содержать мусор — и то, и другое приводится к
  * правилам контролов, а не уходит в задачу как есть. Устаревшие поля (форма

@@ -24,6 +24,8 @@ describe('секция «Прогоны в БД»', () => {
       storedRun: null,
       restoring: false,
       restoreError: null,
+      restored: null,
+      sessionRecordingId: null,
       result: null,
       activeBandKey: null,
       playbackBandKeys: [],

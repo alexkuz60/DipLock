@@ -85,6 +85,7 @@ export function DipolesPanel() {
   const calcParams = useDipoleCalc((state) => state.params)
   const batchJob = useDipoleCalc((state) => state.batchJob)
   const calcResult = useDipoleCalc((state) => state.result)
+  const restored = useDipoleCalc((state) => state.restored)
   const spectrum = useDipoleCalc((state) => state.spectrum)
   const gofThresholdPercent = useDipoleCalc((state) => state.gofThresholdPercent)
   const threshold = useDipoleCalc((state) => state.amplitudeThresholdNam)
@@ -274,6 +275,16 @@ export function DipolesPanel() {
           {calcResult ? (
             <StatusPill tone="neutral" title={`Метод: ${calcResult.method}`}>
               {`Эпох в расчёте: ${calcResult.n_epochs_used} из ${calcResult.n_epochs_total}`}
+            </StatusPill>
+          ) : null}
+          {restored ? (
+            <StatusPill
+              tone="accent"
+              title="Результат загружен без пересчёта: кнопка «Рассчитать пакет» в шапке посчитает заново"
+            >
+              {restored.source === 'browser'
+                ? 'Сохранённый результат (кэш браузера)'
+                : 'Сохранённый результат (БД)'}
             </StatusPill>
           ) : null}
           {staleResult ? (

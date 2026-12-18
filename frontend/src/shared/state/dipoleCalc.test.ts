@@ -13,7 +13,12 @@ import { api } from '@/shared/api/client'
 import type { JobStatus } from '@/shared/api/types'
 import { mockApiFetch } from '@/test/apiMocks'
 import { deferred } from '@/test/deferred'
-import { CALC_PARAM_DEFAULTS, PLAYBACK_DEFAULTS } from '@/shared/lib/dipoleCalcModel'
+import { CALC_PARAM_DEFAULTS, PLAYBACK_DEFAULTS, resultMatchesParams } from '@/shared/lib/dipoleCalcModel'
+import {
+  SESSION_CACHE_VERSION,
+  loadSession,
+  saveSession,
+} from '@/shared/lib/sessionCache'
 import { useDipoleCalc } from './dipoleCalc'
 import {
   analysisPointsFixture,
@@ -22,6 +27,7 @@ import {
   dipoleBatchResultFixture,
   dipoleScanResultFixture,
   jobFixture,
+  recordingReadinessDetailFixture,
   spectrumResultFixture,
 } from '@/test/fixtures'
 
@@ -41,6 +47,8 @@ function resetState() {
     storedRun: null,
     restoring: false,
     restoreError: null,
+    restored: null,
+    sessionRecordingId: null,
     activeBandKey: null,
     playbackBandKeys: [],
     spectrumJob: null,
@@ -55,6 +63,7 @@ const CATALOG_BANDS = ['delta', 'theta', 'alpha', 'beta']
 describe('состояние расчёта диполей', () => {
   beforeEach(() => {
     localStorage.clear()
+    sessionStorage.clear()
     resetState()
   })
 
@@ -781,5 +790,132 @@ describe('показ сохранённого прогона из БД (16.11.20
     expect(state.storedRun).toBeNull()
     expect(state.restoreError).toBeNull()
     expect(state.batch).toBeNull()
+  })
+})
+
+describe('кэш сессии и подхват сохранённых результатов (18.12.2026)', () => {
+  const REC = 'rec-rest'
+
+  beforeEach(() => {
+    localStorage.clear()
+    sessionStorage.clear()
+    resetState()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('поднимает результаты сессии из кэша браузера: перезагрузка не требует пересчёта', () => {
+    const saved = dipoleScanResultFixture({ notch_hz: 50, epoch_length_ms: 500, grid_mm: 4 })
+    saveSession({
+      version: SESSION_CACHE_VERSION,
+      recordingId: REC,
+      savedAt: Date.now(),
+      result: saved,
+      batch: null,
+      activeBandKey: null,
+      playbackBandKeys: [],
+      spectrum: spectrumResultFixture(),
+      refinedPoints: {},
+      eloretaResults: {},
+    })
+
+    expect(useDipoleCalc.getState().restoreSession(REC)).toBe(true)
+    const state = useDipoleCalc.getState()
+    expect(state.result?.points).toHaveLength(4)
+    expect(state.spectrum?.bands).toHaveLength(13)
+    expect(state.restored).toEqual({ source: 'browser' })
+    expect(state.sessionRecordingId).toBe(REC)
+    // Параметры панели — из эха результата: «параметры изменены» не горит
+    expect(state.params).toMatchObject({ notchHz: 50, epochLengthMs: 500, gridMm: 4 })
+    expect(resultMatchesParams(state.result!, state.params)).toBe(true)
+    // Чужой записи снимка нет
+    expect(useDipoleCalc.getState().restoreSession('rec-other')).toBe(false)
+  })
+
+  it('подхватывает сохранённый быстрый расчёт из БД, если пакета нет', async () => {
+    const readiness = recordingReadinessDetailFixture()
+    readiness.stages = (readiness.stages ?? []).map((stage) =>
+      stage.stage === 'package'
+        ? { ...stage, state: 'none', job_id: null, params: null }
+        : stage,
+    )
+    const scanStage = readiness.stages.find((stage) => stage.stage === 'dipoles')
+    mockApiFetch({
+      recordingReadiness: readiness,
+      dipoleScanResult: dipoleScanResultFixture({ notch_hz: 50, grid_mm: 4 }),
+    })
+
+    await useDipoleCalc.getState().restoreFromDb(REC)
+
+    const state = useDipoleCalc.getState()
+    expect(state.result).not.toBeNull()
+    expect(state.restored).toEqual({ source: 'db', jobId: scanStage?.job_id ?? null })
+    expect(state.sessionRecordingId).toBe(REC)
+    expect(state.params.gridMm).toBe(4)
+    expect(state.restoring).toBe(false)
+  })
+
+  it('подхватывает сохранённый пакет из БД (через показ прогона)', async () => {
+    mockApiFetch({
+      recordingReadiness: recordingReadinessDetailFixture(),
+      analyses: {
+        total: 1,
+        items: [analysisSummaryFixture({ id: 8, job_id: 'job-batch-1' })],
+      },
+      dipoleBatchResult: dipoleBatchResultFixture(),
+    })
+
+    await useDipoleCalc.getState().restoreFromDb(REC)
+
+    const state = useDipoleCalc.getState()
+    expect(state.batch?.bands).toHaveLength(2)
+    expect(state.storedRun?.analysisId).toBe(8)
+    expect(state.restored?.source).toBe('db')
+    expect(state.sessionRecordingId).toBe(REC)
+  })
+
+  it('ничего не сохранено — состояние не меняется (раздел предложит пересчитать)', async () => {
+    const readiness = recordingReadinessDetailFixture()
+    readiness.stages = (readiness.stages ?? []).map((stage) => ({
+      ...stage,
+      state: 'none',
+      n_runs: 0,
+      job_id: null,
+      params: null,
+    }))
+    mockApiFetch({ recordingReadiness: readiness })
+
+    await useDipoleCalc.getState().restoreFromDb(REC)
+
+    const state = useDipoleCalc.getState()
+    expect(state.result).toBeNull()
+    expect(state.restored).toBeNull()
+    expect(state.sessionRecordingId).toBeNull()
+  })
+
+  it('пишет снимок результатов в кэш сессии (с дебаунсом) и не затирает его сбросом', () => {
+    vi.useFakeTimers()
+    useDipoleCalc.setState({
+      result: dipoleScanResultFixture(),
+      sessionRecordingId: REC,
+      restored: null,
+    })
+    // Дебаунс: сразу после изменения ссылки снимка ещё нет
+    expect(loadSession(REC)).toBeNull()
+    vi.advanceTimersByTime(500)
+    expect(loadSession(REC)?.result?.points).toHaveLength(4)
+
+    // «Сбросить» снимает ключ записи — снимок не перезаписывается пустым
+    useDipoleCalc.setState({
+      result: dipoleScanResultFixture({ grid_mm: 4 }),
+      sessionRecordingId: REC,
+    })
+    useDipoleCalc.getState().reset()
+    vi.advanceTimersByTime(500)
+    expect(loadSession(REC)?.result?.points).toHaveLength(4)
+    expect(loadSession(REC)?.result?.grid_mm).toBe(7)
   })
 })

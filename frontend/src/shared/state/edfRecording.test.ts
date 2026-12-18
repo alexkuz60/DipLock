@@ -28,11 +28,15 @@ import {
   type EdfParams,
 } from '@/shared/state/edfParams'
 import { mockApiFetch } from '@/test/apiMocks'
+import { SESSION_CACHE_VERSION, saveSession } from '@/shared/lib/sessionCache'
+import { useDipoleCalc } from '@/shared/state/dipoleCalc'
 import {
+  dipoleScanResultFixture,
   evokedResultFixture,
   preprocessJobFixture,
   preprocessResultFixture,
   recordingFixture,
+  recordingReadinessDetailFixture,
 } from '@/test/fixtures'
 
 /** Файл с заданным именем и «весом» (байты не аллоцируем — важен только size). */
@@ -953,5 +957,67 @@ describe('открытие записи по ссылке (3.2б)', () => {
     expect(useEdfRecording.getState().recording).toBeNull()
     expect(useEdfRecording.getState().uploadError).toContain('rec-gone')
     expect(useEdfRecording.getState().uploadProgress).toBeNull()
+  })
+})
+
+describe('открытие записи подхватывает сохранённые результаты (18.12.2026)', () => {
+  beforeEach(() => {
+    sessionStorage.clear()
+    useDipoleCalc.setState({
+      result: null,
+      batch: null,
+      batchJob: null,
+      storedRun: null,
+      restored: null,
+      sessionRecordingId: null,
+      spectrum: null,
+      refinedPoints: {},
+      eloretaResults: {},
+      restoring: false,
+      restoreError: null,
+    })
+  })
+
+  it('снимок кэша браузера поднимается при открытии записи без запросов к серверу', () => {
+    const fetchSpy = mockApiFetch()
+    saveSession({
+      version: SESSION_CACHE_VERSION,
+      recordingId: recordingFixture.recording_id,
+      savedAt: Date.now(),
+      result: dipoleScanResultFixture(),
+      batch: null,
+      activeBandKey: null,
+      playbackBandKeys: [],
+      spectrum: null,
+      refinedPoints: {},
+      eloretaResults: {},
+    })
+
+    useEdfRecording.getState().finishUpload(recordingFixture)
+
+    const calc = useDipoleCalc.getState()
+    expect(calc.result?.points).toHaveLength(4)
+    expect(calc.restored).toEqual({ source: 'browser' })
+    expect(calc.sessionRecordingId).toBe(recordingFixture.recording_id)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('снимка нет — результат подхватывается с сервера (готовность → прогон)', async () => {
+    const readiness = recordingReadinessDetailFixture()
+    readiness.stages = (readiness.stages ?? []).map((stage) =>
+      stage.stage === 'package'
+        ? { ...stage, state: 'none', job_id: null, params: null }
+        : stage,
+    )
+    const fetchSpy = mockApiFetch({ recordingReadiness: readiness })
+
+    useEdfRecording.getState().finishUpload(recordingFixture)
+
+    await vi.waitFor(() =>
+      expect(useDipoleCalc.getState().restored?.source).toBe('db'),
+    )
+    const urls = fetchSpy.mock.calls.map(([input]) => String(input))
+    expect(urls.some((url) => url.includes(`/recordings/${recordingFixture.recording_id}/readiness`))).toBe(true)
+    expect(urls.some((url) => url.includes(`/recordings/${recordingFixture.recording_id}/dipoles/`))).toBe(true)
   })
 })

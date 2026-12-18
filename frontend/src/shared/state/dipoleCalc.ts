@@ -66,6 +66,7 @@ import {
   normalizeCalcView,
   normalizeKdPercent,
   normalizeRefineHalfwin,
+  paramsFromResult,
   type CalcJob,
   type CalcParams,
   type CalcView,
@@ -73,6 +74,7 @@ import {
   type StoredRunView,
 } from '@/shared/lib/dipoleCalcModel'
 import { batchFromStoredPoints } from '@/shared/lib/storedRuns'
+import { SESSION_CACHE_VERSION, loadSession, saveSession } from '@/shared/lib/sessionCache'
 import { cancelRemoteJob, createRunToken, isCancelled, waitForJob } from '@/shared/lib/jobPolling'
 import {
   buildDipoleBatchForm,
@@ -155,6 +157,19 @@ export type DipoleCalcState = {
   restoring: boolean
   /** Текст ошибки показа прогона — отдельно от ошибки расчёта */
   restoreError: string | null
+  /**
+   * Результат показан **без расчёта** (18.12.2026): из кэша браузера
+   * (`sessionStorage`, `shared/lib/sessionCache.ts`) или из сохранённых
+   * результатов записи в БД. `null` — результат посчитан сейчас или его нет.
+   * Панель подписывает это явно, чтобы числа не читались как свежий расчёт.
+   */
+  restored: { source: 'browser' | 'db'; jobId?: string | null } | null
+  /**
+   * Запись, которой принадлежат текущие результаты, — ключ снимка кэша сессии.
+   * `null` — результатов нет (после `reset()`), снимок не пишется: «Сбросить» и
+   * закрытие записи не должны затирать сохранённый результат кэша.
+   */
+  sessionRecordingId: string | null
   /**
    * Активная полоса пакета: её точки показывают проекции, playback и таблица
    * (`result` держит скан активной полосы — прежняя отрисовка работает без правок).
@@ -271,6 +286,21 @@ export type DipoleCalcState = {
    * отбраковки эпох — их БД не хранит).
    */
   showStoredRun: (recordingId: string | null, run: AnalysisSummary) => Promise<void>
+  /**
+   * Поднять результаты открытой сессии из кэша браузера (`sessionStorage`):
+   * перезагрузка страницы/возврат к записи в той же вкладке не требует
+   * пересчёта. `false` — снимка нет (или он чужой версии) — можно спросить
+   * сервер (`restoreFromDb`).
+   */
+  restoreSession: (recordingId: string) => boolean
+  /**
+   * Подхватить сохранённые результаты записи с сервера — **не расчёт**: по
+   * готовности (`GET /recordings/{id}/readiness`) показывается последний пакет
+   * (через `showStoredRun`) или быстрый расчёт (`result_url` прогона `dipoles`).
+   * Ничего не найдено или файл задачи недоступен — состояние не меняется,
+   * раздел предложит пересчитать.
+   */
+  restoreFromDb: (recordingId: string) => Promise<void>
   /** Смена активной полосы пакета: `result` = скан её точек, кадр снимается */
   setActiveBand: (bandKey: string) => void
   /** Переключить полосу в анимации/облаке (чекбокс панели пакета) */
@@ -323,6 +353,8 @@ export const useDipoleCalc = create<DipoleCalcState>()(
       storedRun: null,
       restoring: false,
       restoreError: null,
+      restored: null,
+      sessionRecordingId: null,
       activeBandKey: null,
       playbackBandKeys: [],
       spectrumJob: null,
@@ -511,6 +543,8 @@ export const useDipoleCalc = create<DipoleCalcState>()(
             batchJob: succeededJob(get().batchJob),
             // Свежий расчёт подменяет и показанный ранее прогон из БД
             storedRun: null,
+            restored: null,
+            sessionRecordingId: recordingId,
             restoreError: null,
           }))
         } catch (error) {
@@ -564,9 +598,90 @@ export const useDipoleCalc = create<DipoleCalcState>()(
               source,
               skippedPoints,
             },
+            // Показанный прогон — сохранённый результат, не свежий расчёт;
+            // id записи — ключ снимка кэша сессии (переживает перезагрузку)
+            restored: { source: 'db', jobId: run.job_id ?? null },
+            sessionRecordingId: recordingId,
             restoring: false,
             restoreError: null,
           }))
+        } catch (error) {
+          if (isCancelled(error) || !isCurrent()) return
+          set({ restoring: false, restoreError: apiErrorText(error) })
+        }
+      },
+
+      restoreSession: (recordingId) => {
+        const snapshot = loadSession(recordingId)
+        if (!snapshot) return false
+        // Поллинг прежних задач не должен перетереть восстановленное состояние
+        calcRunToken.cancel()
+        set((state) => ({
+          sessionRecordingId: recordingId,
+          result: snapshot.result,
+          batch: snapshot.batch,
+          activeBandKey: snapshot.activeBandKey,
+          playbackBandKeys: snapshot.playbackBandKeys,
+          spectrum: snapshot.spectrum,
+          refinedPoints: snapshot.refinedPoints,
+          eloretaResults: snapshot.eloretaResults,
+          storedRun: null,
+          restored: { source: 'browser' },
+          restoreError: null,
+          // Показываем результат с его параметрами: «параметры изменены» не горит
+          params: snapshot.result
+            ? paramsFromResult(snapshot.result, state.params)
+            : state.params,
+          selectedPointId: null,
+          selectedEpochIndex: null,
+        }))
+        return true
+      },
+
+      restoreFromDb: async (recordingId) => {
+        if (!recordingId) return
+        // Уже есть результат (кэш браузера/расчёт) — сервер не спрашиваем
+        if (get().result !== null || get().batch !== null) return
+        const token = calcRunToken.next()
+        const isCurrent = () => calcRunToken.isCurrent(token)
+        set({ restoring: true, restoreError: null })
+        try {
+          const readiness = await api.recordingReadiness(recordingId)
+          if (!isCurrent()) return
+          const stages = new Map((readiness.stages ?? []).map((stage) => [stage.stage, stage]))
+          if (stages.get('package')?.state === 'ready') {
+            const page = await api.analyses({ recording_id: recordingId, limit: 1 })
+            if (!isCurrent()) return
+            const run = page.items?.[0]
+            if (run && run.id != null) {
+              // Полный контракт пакета — существующим путём показа прогона
+              await get().showStoredRun(recordingId, run)
+              return
+            }
+          }
+          const scanStage = stages.get('dipoles')
+          if (scanStage?.state === 'ready' && scanStage.job_id) {
+            try {
+              const result = await api.dipoles.result(recordingId, scanStage.job_id)
+              if (!isCurrent()) return
+              set((state) => ({
+                result,
+                sessionRecordingId: recordingId,
+                params: paramsFromResult(result, state.params),
+                storedRun: null,
+                restored: { source: 'db', jobId: scanStage.job_id ?? null },
+                restoring: false,
+                restoreError: null,
+                selectedPointId: null,
+                selectedEpochIndex: null,
+              }))
+              return
+            } catch {
+              // Файл задачи недоступен (вытеснен/нет) — честно ничего не показываем:
+              // раздел предложит пересчитать
+            }
+          }
+          set({ restoring: false })
         } catch (error) {
           if (isCancelled(error) || !isCurrent()) return
           set({ restoring: false, restoreError: apiErrorText(error) })
@@ -625,7 +740,12 @@ export const useDipoleCalc = create<DipoleCalcState>()(
           if (!isCurrent()) return
           const spectrum = await api.spectrum.result(recordingId, created.job_id)
           if (!isCurrent()) return
-          set({ spectrum, spectrumJob: succeededJob(get().spectrumJob) })
+          set({
+            spectrum,
+            spectrumJob: succeededJob(get().spectrumJob),
+            // Спектр принадлежит открытой записи: снимок кэша сессии — по ней
+            sessionRecordingId: recordingId,
+          })
         } catch (error) {
           if (isCancelled(error) || !isCurrent()) return
           set({
@@ -737,6 +857,10 @@ export const useDipoleCalc = create<DipoleCalcState>()(
           storedRun: null,
           restoring: false,
           restoreError: null,
+          // Результаты сброшены — снимок кэша сессии не переписываем (ключ пуст):
+          // «Сбросить» и закрытие записи не затирают сохранённое в sessionStorage
+          restored: null,
+          sessionRecordingId: null,
           activeBandKey: null,
           playbackBandKeys: [],
           spectrumJob: null,
@@ -880,3 +1004,47 @@ function succeededJob(previous: CalcJob | null): CalcJob {
 function failedJob(previous: CalcJob | null, message: string): CalcJob {
   return { ...(previous ?? runningJob()), status: 'failed', progress: 0, error: message }
 }
+
+/**
+ * Автосохранение снимка результатов в кэш сессии (`sessionStorage`, правка
+ * 18.12.2026): перезагрузка страницы/возврат к записи в той же вкладке больше
+ * не требуют пересчёта. Пишем по изменению результатов с дебаунсом: расчёт
+ * приходит пачкой, а переключение полосы/чекбоксов меняет ссылки несколько раз
+ * подряд. Ключ — запись текущих результатов (`sessionRecordingId`); после
+ * `reset()` он `null`, и снимок не переписывается — «Сбросить» и закрытие
+ * записи сохранённый результат кэша не затирают.
+ */
+const SESSION_SAVE_DEBOUNCE_MS = 400
+let sessionSaveTimer: ReturnType<typeof setTimeout> | null = null
+
+useDipoleCalc.subscribe((state, prev) => {
+  const resultsChanged =
+    state.result !== prev.result ||
+    state.batch !== prev.batch ||
+    state.spectrum !== prev.spectrum ||
+    state.refinedPoints !== prev.refinedPoints ||
+    state.eloretaResults !== prev.eloretaResults ||
+    state.activeBandKey !== prev.activeBandKey ||
+    state.playbackBandKeys !== prev.playbackBandKeys
+  if (!resultsChanged) return
+  const recordingId = state.sessionRecordingId
+  if (!recordingId) return
+  if (sessionSaveTimer !== null) clearTimeout(sessionSaveTimer)
+  sessionSaveTimer = setTimeout(() => {
+    sessionSaveTimer = null
+    const current = useDipoleCalc.getState()
+    if (current.sessionRecordingId !== recordingId) return
+    saveSession({
+      version: SESSION_CACHE_VERSION,
+      recordingId,
+      savedAt: Date.now(),
+      result: current.result,
+      batch: current.batch,
+      activeBandKey: current.activeBandKey,
+      playbackBandKeys: current.playbackBandKeys,
+      spectrum: current.spectrum,
+      refinedPoints: current.refinedPoints,
+      eloretaResults: current.eloretaResults,
+    })
+  }, SESSION_SAVE_DEBOUNCE_MS)
+})
