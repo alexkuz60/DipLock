@@ -437,10 +437,24 @@ export type EdfParamsState = {
   params: EdfParams
   /** Каналы записи, доступные для выбора (пустой — запись не загружена) */
   availableChannels: string[]
+  /**
+   * Владелец `availableChannels`: id записи (или `'demo'`). Правка 19.12.2026:
+   * выбор каналов принадлежит записи. Пока он жил только в `params` (который
+   * персистится в localStorage), выбор прежней записи молча переносился на
+   * следующую: после записи с 10 каналами во всех следующих оставалось по 10
+   * видимых треков (ручная проверка, 19.12.2026).
+   */
+  channelsRecordingId: string | null
   /** Снимки результатов по стадиям (null — стадия ещё не рассчитывалась) */
   stageApplied: EdfStageSnapshot
   setParams: (patch: Partial<EdfParams>) => void
-  setAvailableChannels: (channels: string[]) => void
+  /**
+   * Каналы новой записи. `recordingId` — её id: у **другой** записи выбор
+   * сбрасывается на все её каналы, повторное открытие той же сохраняет выбор
+   * пользователя. Без id (демо, тесты) выбор тоже сбрасывается — «показываем
+   * все каналы».
+   */
+  setAvailableChannels: (channels: string[], recordingId?: string | null) => void
   toggleChannel: (name: string) => void
   setAllChannels: (visible: boolean) => void
   /** Сброс к значениям сервера (пороги/эпохи из `/meta`) */
@@ -469,16 +483,25 @@ export const useEdfParams = create<EdfParamsState>()(
     (set) => ({
       params: { ...EDF_PARAM_DEFAULTS },
       availableChannels: [],
+      channelsRecordingId: null,
       stageApplied: emptyStageSnapshot(),
       setParams: (patch) => set((state) => ({ params: { ...state.params, ...patch } })),
-      setAvailableChannels: (channels) =>
+      setAvailableChannels: (channels, recordingId = null) =>
         set((state) => {
+          // Выбор каналов принадлежит записи (правка 19.12.2026): у новой
+          // записи показываем все её каналы, иначе выбор прежней записи молча
+          // скрывал бы часть монтажа («во всех записях по 10 каналов»).
+          const sameRecording =
+            recordingId !== null && recordingId === state.channelsRecordingId
           const known = new Set(channels)
           const kept = state.params.visibleChannels.filter((name) => known.has(name))
           return {
             availableChannels: channels,
-            // Первая загрузка записи: показываем все каналы; иначе сохраняем выбор.
-            params: { ...state.params, visibleChannels: kept.length ? kept : [...channels] },
+            channelsRecordingId: recordingId,
+            params: {
+              ...state.params,
+              visibleChannels: sameRecording && kept.length ? kept : [...channels],
+            },
           }
         }),
       toggleChannel: (name) =>

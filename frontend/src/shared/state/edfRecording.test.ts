@@ -65,6 +65,7 @@ describe('состояние раздела EDF', () => {
     useEdfParams.setState({
       params: { ...EDF_PARAM_DEFAULTS },
       availableChannels: [],
+      channelsRecordingId: null,
       stageApplied: emptyStageSnapshot(),
     })
   })
@@ -227,6 +228,7 @@ describe('слои видимости сигналов (шаг 2 плана)', (
     useEdfParams.setState({
       params: { ...EDF_PARAM_DEFAULTS },
       availableChannels: [],
+      channelsRecordingId: null,
       stageApplied: emptyStageSnapshot(),
     })
   })
@@ -630,6 +632,7 @@ describe('запуск стадии по кнопке (срез 2.7)', () => {
     useEdfParams.setState({
       params: { ...EDF_PARAM_DEFAULTS },
       availableChannels: [],
+      channelsRecordingId: null,
       stageApplied: emptyStageSnapshot(),
     })
   })
@@ -925,7 +928,7 @@ describe('открытие записи по ссылке (3.2б)', () => {
       uploadError: null,
       demo: null,
     })
-    useEdfParams.setState({ availableChannels: [] })
+    useEdfParams.setState({ availableChannels: [], channelsRecordingId: null })
   })
   afterEach(() => vi.restoreAllMocks())
 
@@ -938,6 +941,30 @@ describe('открытие записи по ссылке (3.2б)', () => {
     expect(useEdfRecording.getState().recording?.recording_id).toBe('rec-1')
     expect(useEdfRecording.getState().uploadError).toBeNull()
     expect(useEdfParams.getState().availableChannels).toEqual(recordingFixture.channels)
+  })
+
+  it('выбор каналов не переезжает на другую запись: показываются все её каналы (19.12.2026)', async () => {
+    const eighteen = [
+      'F3', 'F4', 'C3', 'C4', 'P3', 'P4', 'O1', 'O2',
+      'F7', 'F8', 'T7', 'T8', 'P7', 'P8', 'Fz', 'Cz', 'Pz', 'Oz',
+    ]
+    const first = recordingFixture // 10 каналов
+    const firstChannels = first.channels ?? []
+    const second = { ...recordingFixture, recording_id: 'rec-2', n_channels: 18, channels: eighteen }
+    vi.spyOn(api, 'recording').mockImplementation(async (recordingId: string) =>
+      recordingId === 'rec-2' ? second : first,
+    )
+
+    await openRecordingById('rec-1')
+    expect(useEdfParams.getState().params.visibleChannels).toEqual(firstChannels)
+
+    // Пользователь скрыл часть каналов в первой записи
+    useEdfParams.getState().setParams({ visibleChannels: firstChannels.slice(0, 4) })
+
+    // Другая запись из БД/ссылки открывается со всеми своими каналами,
+    // а не с урезанным выбором прежней («во всех записях по 10 каналов»)
+    await openRecordingById('rec-2')
+    expect(useEdfParams.getState().params.visibleChannels).toEqual(eighteen)
   })
 
   it('та же запись уже открыта — без запроса (идемпотентно)', async () => {

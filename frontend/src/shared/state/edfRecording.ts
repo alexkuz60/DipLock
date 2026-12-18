@@ -32,7 +32,12 @@ import {
   JobFailedError,
   waitForJob,
 } from '@/shared/lib/jobPolling'
-import { decodeSignalFrame, frameFromSignalData, type SignalFrame } from '@/shared/lib/signalFrame'
+import {
+  DEMO_SOURCE_ID,
+  decodeSignalFrame,
+  frameFromSignalData,
+  type SignalFrame,
+} from '@/shared/lib/signalFrame'
 import {
   DEMO_LAYERS_SEED,
   demoLayers,
@@ -606,7 +611,7 @@ export const useEdfRecording = create<EdfRecordingState>()((set, get) => ({
     })
     // Демо-каналы становятся «доступными»: вьюер и блок «Каналы» работают
     // с реальным выбором пользователя, а не с отдельной веткой логики.
-    useEdfParams.getState().setAvailableChannels(signal.channels)
+    useEdfParams.getState().setAvailableChannels(signal.channels, DEMO_SOURCE_ID)
   },
   closeDemo: () => set({ demo: null, layers: null, epochMarks: [], artifactTypes: null }),
 
@@ -1023,7 +1028,10 @@ export async function startUpload(file: File): Promise<void> {
  */
 function applyRecordingMeta(meta: RecordingMeta): void {
   useEdfRecording.getState().finishUpload(meta)
-  useEdfParams.getState().setAvailableChannels(meta.channels ?? [])
+  // Каналы записи — с её id (правка 19.12.2026): выбор каналов принадлежит
+  // записи, у новой записи показываются все её каналы (прежний выбор молча
+  // скрывал часть монтажа). Повторное открытие той же записи выбор сохраняет.
+  useEdfParams.getState().setAvailableChannels(meta.channels ?? [], meta.recording_id)
   // Событие нарезки/ERP (N2/2.7) принадлежит записи: сверяем выбор с событиями
   // новой записи, иначе «Нарезка эпохи» в событийном режиме уходила бы в 400
   useEdfParams

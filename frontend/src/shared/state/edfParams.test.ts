@@ -22,6 +22,7 @@ function resetStore(): void {
   useEdfParams.setState({
     params: { ...EDF_PARAM_DEFAULTS },
     availableChannels: [],
+    channelsRecordingId: null,
     stageApplied: emptyStageSnapshot(),
   })
 }
@@ -62,22 +63,45 @@ describe('слой параметров EDF', () => {
     expect(params.epochLengthMs).toBe(EDF_PARAM_DEFAULTS.epochLengthMs)
   })
 
-  it('при первой загрузке записи показывает все каналы, при следующей сохраняет выбор', () => {
+  it('выбор каналов принадлежит записи: та же запись сохраняет выбор, другая — все каналы', () => {
     const store = useEdfParams.getState()
 
-    store.setAvailableChannels(['Fp1', 'Fp2', 'C3'])
+    store.setAvailableChannels(['Fp1', 'Fp2', 'C3'], 'rec-1')
     expect(useEdfParams.getState().params.visibleChannels).toEqual(['Fp1', 'Fp2', 'C3'])
 
     useEdfParams.getState().toggleChannel('C3')
     expect(useEdfParams.getState().params.visibleChannels).toEqual(['Fp1', 'Fp2'])
 
-    // Другая запись с тем же набором каналов — прежний выбор не теряется
-    useEdfParams.getState().setAvailableChannels(['Fp1', 'Fp2', 'C3'])
+    // Та же запись (повторное открытие/догрузка паспорта) — выбор не теряется
+    useEdfParams.getState().setAvailableChannels(['Fp1', 'Fp2', 'C3'], 'rec-1')
     expect(useEdfParams.getState().params.visibleChannels).toEqual(['Fp1', 'Fp2'])
 
-    // Запись без выбранных каналов — показываем доступные
-    useEdfParams.getState().setAvailableChannels(['F4', 'C4'])
+    // Другая запись с теми же каналами — показываем все её каналы, а не
+    // унаследованный выбор прежней (правка 19.12.2026: иначе после записи с
+    // 10 каналами во всех следующих оставалось по 10 видимых треков)
+    useEdfParams.getState().setAvailableChannels(['Fp1', 'Fp2', 'C3'], 'rec-2')
+    expect(useEdfParams.getState().params.visibleChannels).toEqual(['Fp1', 'Fp2', 'C3'])
+
+    // Другая запись без выбранных каналов — показываем доступные
+    useEdfParams.getState().setAvailableChannels(['F4', 'C4'], 'rec-3')
     expect(useEdfParams.getState().params.visibleChannels).toEqual(['F4', 'C4'])
+  })
+
+  it('запись с 10 каналами не урезает выбор следующей записи (регрессия 19.12.2026)', () => {
+    const store = useEdfParams.getState()
+    const ten = ['Fp1', 'Fp2', 'F3', 'F4', 'C3', 'C4', 'P3', 'P4', 'O1', 'O2']
+    const eighteen = [
+      'F3', 'F4', 'C3', 'C4', 'P3', 'P4', 'O1', 'O2',
+      'F7', 'F8', 'T7', 'T8', 'P7', 'P8', 'Fz', 'Cz', 'Pz', 'Oz',
+    ]
+
+    store.setAvailableChannels(ten, 'rec-ten')
+    expect(useEdfParams.getState().params.visibleChannels).toEqual(ten)
+
+    // Следующая запись открывается целиком, а не пересечением с прежним выбором
+    useEdfParams.getState().setAvailableChannels(eighteen, 'rec-eighteen')
+    expect(useEdfParams.getState().params.visibleChannels).toEqual(eighteen)
+    expect(useEdfParams.getState().channelsRecordingId).toBe('rec-eighteen')
   })
 
   it('setAllChannels включает и выключает все каналы записи', () => {
