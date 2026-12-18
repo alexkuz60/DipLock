@@ -8,6 +8,13 @@
 - MNE API дрейфует между версиями: `psd_welch`→`compute_psd`, `standard_1020`→`colin27_1020`,
   `read_labels_from_parc`→`read_labels_from_annot`, `baseline` по умолчанию `(None, 0)`,
   `ICA(random_state=…)` → `ICA(rng=…)` (сигнатура 1.13 принимает оба, первый deprecated).
+  **`colin27_1020` отдаёт `get_positions()['coord_frame'] == 'mri'`** (surface RAS шаблона),
+  а не head, как прежний `standard_1020`: позиции для свинцового поля/сетки/`head_to_mni`
+  обязаны быть в head — `spectral._montage_positions` переводит их
+  `montage.apply_trans(mne.channels.compute_native_head_t(montage))` (совпадение с
+  `raw.set_montage` — до 0,001 мм; разница кадров ≈ (−2, −33, −41) мм и давала «диполи в
+  мозжечке», см. `docs/rules/dipoles.md`). Стражи — `tests/test_spectral.py`
+  (`test_channel_positions_are_head_frame`) и `tests/test_dipole_scanner.py`.
   Проверяйте актуальный API через тесты.
 - Тема автоотчёта («Итоги», `services/report.py`: `THEME_CSS`/`THEME_JS`) — CSS-оверрайды поверх
   разметки `mne.Report` с встроенным **Bootstrap 5.1.1** (селекторы `html[data-theme="dark"]`,

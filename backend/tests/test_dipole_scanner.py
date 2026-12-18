@@ -207,6 +207,68 @@ def test_scan_point_recovers_synthetic_dipole():
     assert GRID_STEP_MM / 2.0 <= fit.ci_mm <= GRID_RADIUS_MM
 
 
+def test_scan_point_recovers_frontal_source():
+    """Фронтальный источник возвращается на своё место (кадр координат электродов).
+
+    Прежний баг (18.12.2026): позиции монтажа в MRI-кадре сдвигали находку на
+    ~33 мм назад и ~41 мм вниз при том же GOF (0.99) — «мозжечковый» ответ
+    здесь просто не проходит: источник во фронтальной коре.
+    """
+    electrodes = _electrodes()
+    grid = candidate_grid()
+    true_position = np.array([0.0, 0.060, 0.060])  # head-кадр, фронтальная кора
+    true_moment = np.array([1.0, 0.0, 0.0])
+    gain, _ = _leadfield(electrodes, true_position.reshape(1, 3))
+    signal = (gain[:, 0, :] @ true_moment) * 1e-6
+
+    fit = scan_point(electrodes, signal, grid)
+
+    step_m = GRID_STEP_MM / 1000.0
+    assert np.linalg.norm(fit.position_m - true_position) <= 1.5 * step_m
+    assert fit.gof > 0.95
+    assert fit.position_m[1] > 0.040 and fit.position_m[2] > 0.040
+
+
+_NEEDS_FSAVERAGE = pytest.mark.skipif(
+    not os.path.exists(
+        os.path.join(settings.subjects_dir, "fsaverage", "surf", "lh.pial")
+    ) or not os.path.exists(settings.fsaverage_trans),
+    reason="fsaverage недоступен (surface/transform)",
+)
+
+
+@_NEEDS_FSAVERAGE
+def test_grid_covers_fsaverage_cortex():
+    """Сетка поиска покрывает кору fsaverage целиком (в head-кадре).
+
+    Замер 18.12.2026: pial fsaverage в head-кадре лежит в x ∈ [−71, 68],
+    y ∈ [−73, 100], z ∈ [−8, 121] мм (минимально описывающий шар — центр
+    (−2; 13,4; 39,2), R = 88,2). Прежние (0, 0, 40) + R = 70 покрывали 72 %
+    вершин: фронтальный полюс упирался в границу сетки с ошибкой 12 мм.
+    Страж констант: меняете ``GRID_CENTER_MM``/``GRID_RADIUS_MM`` — тест
+    обязан пройти (или новое покрытие должно быть осознанным решением).
+    """
+    import mne
+
+    trans = mne.read_trans(settings.fsaverage_trans, verbose=False)
+    rotation, shift = trans["trans"][:3, :3], trans["trans"][:3, 3]
+    surfaces = []
+    for hemi in ("lh", "rh"):
+        vertices, _ = mne.read_surface(
+            os.path.join(settings.subjects_dir, "fsaverage", "surf", f"{hemi}.pial"),
+            verbose=False,
+        )
+        surfaces.append(vertices / 1000.0)  # read_surface отдаёт миллиметры
+    pial_head = (np.concatenate(surfaces) - shift) @ rotation  # MRI → head
+    center = np.asarray(GRID_CENTER_MM, dtype=float) / 1000.0
+    distance = np.linalg.norm(pial_head - center, axis=1)
+    inside = float(np.mean(distance <= GRID_RADIUS_MM / 1000.0))
+    assert inside == 1.0, (
+        f"вне сетки {100 * (1 - inside):.1f} % коры "
+        f"(дальняя вершина {distance.max() * 1000:.0f} мм от центра)"
+    )
+
+
 def test_scan_fit_reports_riv_only_with_whitener():
     """RIV (2.6/N23) считается только с ковариацией шума: без неё — `None`.
 

@@ -181,7 +181,11 @@ def spectrum_signature(params: SpectrumParams, cfg: Settings, channels: Sequence
         # v4 (правка 20.10.2026): белые точки датчиков (залитый круг — реальные
         # каналы, окружность — отсутствующие в записи), светлые изолинии —
         # картинки прежней отрисовки в кэше не отдаются.
-        "v4-topomap-sensors",
+        # v5 (правка 18.12.2026): позиции монтажа приходят в head-кадре
+        # (`colin27_1020` в MNE 1.13 — MRI-кадр, переводим), проекция скальпа
+        # сдвинулась на ~3° — картинки, собранные по прежним координатам, не
+        # отдаются под новой подписью.
+        "v5-topomap-head-frame",
     )).encode("utf-8"))
     return digest.hexdigest()[:16]
 
@@ -204,13 +208,28 @@ def clear_spectrum_cache(cfg: Settings, recording_id: str | None = None) -> None
 
 @lru_cache(maxsize=4)
 def _montage_positions(montage_name: str) -> dict[str, np.ndarray]:
-    """Координаты каналов монтажа в системе головы (кэш: файл монтажа читается раз).
+    """Координаты каналов монтажа **в системе головы** (кэш: монтаж читается раз).
 
     Имя монтажа берётся из общего списка `edf_loader` (MNE 1.13 переименовал
     `standard_1020` в `colin27_1020`), чтобы не дублировать правила версий.
+
+    Система координат — не формальность (правка 18.12.2026): новый монтаж MNE
+    1.13 (`colin27_1020`) хранится в **MRI-кадре** (surface RAS шаблона,
+    ``coord_frame='mri'``), а не в head, как прежний `standard_1020`. Разница —
+    сдвиг ≈ (−2, −33, −41) мм (Fp1: (−29, 84, −7) против head (−31, 115, 28) мм).
+    Свинцовое поле быстрого расчёта диполей и сетка поиска живут в head-кадре,
+    поэтому позиции обязаны приходить в head: иначе все диполи уезжают на ~30 мм
+    назад и ~40 мм вниз (кора→«мозжечок»). Перевод — тем же ``Transform``, что
+    применяет ``raw.set_montage`` (совпадение с ``info['chs'][i]['loc']`` — до
+    0,001 мм, страж — ``tests/test_spectral.py``). Фолбэк на прежнее имя монтажа
+    (MNE < 1.13) уже отдаёт head-кадр — перевод тогда не нужен.
     """
     # MNE 1.13: `make_standard_montage(kind, head_size='auto')` — без verbose.
     montage = mne.channels.make_standard_montage(montage_name)
+    if montage.get_positions()["coord_frame"] != "head":
+        # MRI (surface RAS) → head по фидуциалам самого монтажа: то же
+        # преобразование, что делает `raw.set_montage(name)` (`_get_montage_in_head`).
+        montage.apply_trans(mne.channels.compute_native_head_t(montage))
     return {
         name: np.asarray(position, dtype=float)
         for name, position in montage.get_positions()["ch_pos"].items()
@@ -218,7 +237,12 @@ def _montage_positions(montage_name: str) -> dict[str, np.ndarray]:
 
 
 def channel_positions(channels: Sequence[str]) -> dict[str, np.ndarray]:
-    """Позиции каналов записи по монтажу 10-20 (только те, что нашлись).
+    """Позиции каналов записи по монтажу 10-20 в **системе головы** (нашлись — какие есть).
+
+    Frame — head (как у ``raw.info['chs'][i]['loc'][:3]`` после ``set_montage``):
+    позиции идут в свинцовое поле быстрого расчёта диполей, в сетку поиска
+    (``dipole_scanner``, head-кадр) и в ``head_to_mni`` — другая система
+    координат даёт систематический сдвиг локализации (см. ``_montage_positions``).
 
     Пустой dict — монтаж недоступен: спектр всё равно считается, а топокарты не
     строятся (UI покажет числа и предупреждение) — «рисовать наугад» нельзя.

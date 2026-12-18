@@ -154,6 +154,35 @@ def test_compute_spectrum_computes_signature_once(tmp_path, monkeypatch):
     assert len(calls) == 1
 
 
+def test_channel_positions_are_head_frame():
+    """Позиции монтажа — в системе головы, как ``info`` после ``set_montage``.
+
+    Страж от смены coordinate frame в MNE (правка 18.12.2026): ``colin27_1020``
+    в MNE 1.13 хранится в MRI-кадре (surface RAS), и пока ``channel_positions``
+    отдавал его как есть, свинцовое поле считалось по электродам, сдвинутым на
+    ~(−2, −33, −41) мм относительно сетки поиска (head-кадр), — все диполи
+    уезжали на ~30 мм назад и ~40 мм вниз (кора → «мозжечок»).
+    """
+    import mne
+
+    channels = list(settings.standard_channels)
+    positions = channel_positions(channels)
+    assert set(positions) == set(channels)
+    info = mne.create_info(channels, 500.0, "eeg")
+    raw = mne.io.RawArray(np.zeros((len(channels), 500)), info, verbose=False)
+    raw.set_montage("colin27_1020", verbose=False)
+    for channel in raw.info["chs"]:
+        name = channel["ch_name"]
+        loc = np.asarray(channel["loc"][:3], dtype=float)
+        assert np.allclose(positions[name], loc, atol=5e-4), f"{name}: не head-кадр"
+    # Якоря head-кадра, мм: Fp1 надо лбом (>100 вперёд, >20 вверх), затылок
+    # сзади, темя сверху. В MRI-кадре (до правки) они были бы на ~40 мм ниже.
+    fp1, oz, cz = positions["Fp1"] * 1000.0, positions["Oz"] * 1000.0, positions["Cz"] * 1000.0
+    assert fp1[1] > 100.0 and fp1[2] > 20.0
+    assert oz[1] < -70.0
+    assert cz[2] > 100.0
+
+
 def test_topomap_png_is_circle_with_transparent_outside():
     """Топокарта — RGBA-палитра MNE: вне контура головы прозрачно, внутри цвет «дышит»."""
     channels = list(settings.standard_channels[:8])
